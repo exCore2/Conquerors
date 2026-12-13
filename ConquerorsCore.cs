@@ -91,8 +91,27 @@ public partial class Conquerors : BaseSettingsPlugin<ConquerorsSettings>
 
     #region Render/Tick
 
+    public override bool Initialise()
+    {
+        Input.RegisterKey(Settings.AutomateHotkey.Value);
+        Settings.AutomateHotkey.OnValueChanged = () => Input.RegisterKey(Settings.AutomateHotkey.Value);
+        Settings.Enable.OnValueChanged += (_, enabled) =>
+        {
+            if (!enabled)
+                ReleaseAutomation("plugin disabled");
+        };
+        return true;
+    }
+
+    public override void OnUnload() => ReleaseAutomation("plugin unloaded");
+
+    public override void OnClose() => ReleaseAutomation("overlay closing");
+
+    public override void OnPluginDestroyForHotReload() => ReleaseAutomation("plugin reloading");
+
     public override void AreaChange(AreaInstance area)
     {
+        Stop("area changed");
         _logged.Clear();
         _state = null;
         _solution = null;
@@ -110,12 +129,15 @@ public partial class Conquerors : BaseSettingsPlugin<ConquerorsSettings>
             _state = TryReadState(serverData?.ConquerorsBattle, serverData?.Conquerors, out var state) ? state : null;
             UpdateSolution();
             UpdatePreplan(serverData?.ConquerorsBattle, serverData?.Conquerors);
+            UpdateAutomation();
         }
         catch (Exception e)
         {
             _state = null;
             _preplan = null;
             Fail($"{e.GetType().Name}: {e.Message}");
+            Stop($"{e.GetType().Name}: {e.Message}");
+            PumpAutomation();
         }
     }
 
@@ -226,7 +248,8 @@ public partial class Conquerors : BaseSettingsPlugin<ConquerorsSettings>
         if (GameController.IngameState.Camera.ConquerorsCamera == null)
             return Fail("battle camera not found");
 
-        state = new BattleState(army, enemy, placed, battle.CatapultCell is { } catapult ? new Zone(catapult.X, catapult.Y) : null, battle);
+        Zone? blocked = battle.CatapultCell is { } cell && cell.X >= 0 && cell.X < GridRows && cell.Y >= 0 && cell.Y < battle.Lanes ? new Zone(cell.X, cell.Y) : null;
+        state = new BattleState(army, enemy, placed, blocked, battle);
         return true;
     }
 

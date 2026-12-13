@@ -18,11 +18,11 @@ public sealed record Assignment(Squad Squad, Zone Zone, Squad Target, float Deal
 
 public sealed record Solution(IReadOnlyList<Assignment> Items, (float Main, float Other) Score, IReadOnlyList<int> BenchedSlots);
 
-public sealed record Portrait(int TroopId, RectangleF Rect, long Frame);
+public sealed record Portrait(int TroopId, int Count, RectangleF Rect, long Frame);
 
 public sealed record HeldSquad(int TroopId, int Count);
 
-public sealed record SplitWindow(int TroopId, int Value, int Max, RectangleF Rect);
+public sealed record SplitWindow(int TroopId, int Value, int Max, RectangleF Rect, RectangleF Bar, RectangleF Confirm);
 
 public sealed record Preplan(Squad[] Chosen, Squad[] Army, Squad[] Stock, RectangleF[] Slots, Portrait[] Reserve, RectangleF? Button, SplitWindow Split, HeldSquad Held);
 
