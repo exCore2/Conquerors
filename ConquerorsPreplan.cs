@@ -6,24 +6,19 @@ using System.Numerics;
 using System.Threading;
 using System.Threading.Tasks;
 using ExileCore2.PoEMemory;
+using ExileCore2.PoEMemory.Elements.Conquerors;
+using ExileCore2.PoEMemory.FilesInMemory.Conquerors;
 using ExileCore2.PoEMemory.MemoryObjects;
+using ExileCore2.PoEMemory.MemoryObjects.Conquerors;
 using ExileCore2.Shared.Enums;
-using GameOffsets2.Native;
-using static Conquerors.ConquerorsOffsets;
 using RectangleF = ExileCore2.Shared.RectangleF;
 
 namespace Conquerors;
 
 public partial class Conquerors
 {
-    private const string EnemyGridTexture = "CompositionEnemyBg.dds";
-    private const string ReserveTexture = "ReserveBg.dds";
-    private const string MissionEnemyDat = "Data/Balance/ConquerorsMissionEnemyTroops.dat";
-    private const int MaxMissionEnemies = 5000;
     private static readonly Zone SiegeZone = new(BackRow, 1);
-    private const int MaxReserve = 256;
     private const int MaxRounds = 24;
-    private const int WindowSearchDepth = 11;
     private const float SlotNumberHeight = 0.48f;
     private const float SlotNumberCentre = 0.4f;
     private const float CountTextScale = 1.3f;
@@ -31,13 +26,8 @@ public partial class Conquerors
     private const float SplitTextTop = 0.62f;
     private const float CountTop = 0.68f;
 
-    private Element _enemyGrid;
-    private long _missionFile;
+    private List<ConquerorsMissionEnemyTroop> _siegesFrom;
     private HashSet<string> _siegeArmies;
-    private Element _armyBar;
-    private Element _reserve;
-    private Element _armyGrid;
-    private long _nextPreplanSearch;
     private long _noPortraitsSince;
     private Preplan _preplan;
     private readonly Dictionary<string, Squad[]> _choices = new();
@@ -49,15 +39,10 @@ public partial class Conquerors
     private Squad[] _slotsFor;
     private int[] _slots;
 
-    #region Prepla nState
+    #region PreplanState
 
     private void ResetPreplan()
     {
-        _enemyGrid = null;
-        _armyBar = null;
-        _reserve = null;
-        _armyGrid = null;
-        _nextPreplanSearch = 0;
         _preplan = null;
         CancelChoice();
         _choices.Clear();
@@ -67,7 +52,7 @@ public partial class Conquerors
         _slots = null;
     }
 
-    private void UpdatePreplan(MechanicHandler battle, MechanicHandler management)
+    private void UpdatePreplan(ConquerorsBattle battle, ConquerorsState management)
     {
         _preplan = null;
         if (!TryReadPreplan(battle, management, out var army, out var stock, out var enemy))
@@ -81,96 +66,31 @@ public partial class Conquerors
             _preplan = BuildPreplan(army, stock);
     }
 
-    private bool TryReadPreplan(MechanicHandler battle, MechanicHandler management, out Squad[] army, out Squad[] stock, out Squad[] enemy)
+    private bool TryReadPreplan(ConquerorsBattle battle, ConquerorsState management, out Squad[] army, out Squad[] stock, out Squad[] enemy)
     {
         army = null;
         stock = null;
         enemy = null;
-        if (battle != null || management == null || !IsPreplanOpen())
+        var attack = GameController.IngameState.IngameUi.WorldMap?.Conquerors?.AttackMissionWindow;
+        if (battle != null || management == null || attack is not { IsVisible: true })
         {
             _noPortraitsSince = 0;
             return false;
         }
 
-        if (management.Address == 0)
-            return Fail("management handler pointer is 0");
-
-        return TryLoadTroops() && TryReadEnemy(out enemy) && TryReadStateAddress(management.Address, out var state)
-            && TryReadArmy(state, true, out army) && TryReadStock(state, army, out stock);
+        return TryReadEnemy(attack, out enemy) && TryReadArmy(management, true, out army) && TryReadStock(management, army, out stock);
     }
 
-    private bool IsPreplanOpen()
-    {
-        var popup = IsOpen(_enemyGrid, EnemyGridTexture) && IsOpen(_armyBar, ArmySlotsTexture);
-        var armyWindow = IsOpen(_reserve, ReserveTexture) && IsOpen(_armyGrid, ArmySlotsTexture);
-        var now = Environment.TickCount64;
-        if ((!popup || !armyWindow) && now >= _nextPreplanSearch)
-        {
-            _nextPreplanSearch = now + WindowSearchMs;
-            if (!popup)
-                (_enemyGrid, _armyBar) = FindPopupParts();
-            if (_enemyGrid != null && !armyWindow)
-                (_reserve, _armyGrid) = FindWindowParts(ReserveTexture);
-        }
-
-        return IsOpen(_enemyGrid, EnemyGridTexture);
-    }
-
-    private (Element Anchor, Element Slots) FindPopupParts()
-    {
-        var worldMap = GameController.IngameState.IngameUi.WorldMap;
-        return worldMap is { IsVisible: true } && IsMissionsMap(worldMap) ? FindParts(worldMap, EnemyGridTexture) : default;
-    }
-
-    private static bool IsMissionsMap(Element worldMap) =>
-        worldMap.Children.Any(x => x.IsVisible && x.ChildCount >= 2 && x.GetChildAtIndex(1)?.Text?.Trim() == "Missions");
-
-    private (Element Anchor, Element Slots) FindWindowParts(string anchorTexture)
-    {
-        foreach (var window in GameController.IngameState.IngameUi.Children)
-        {
-            if (window.IsVisible && FindParts(window, anchorTexture) is { Anchor: not null } parts)
-                return parts;
-        }
-
-        return default;
-    }
-
-    private static (Element Anchor, Element Slots) FindParts(Element window, string anchorTexture) =>
-        FindByTexture(window, anchorTexture, true, WindowSearchDepth) is { } anchor
-            ? (anchor, FindByTexture(window, ArmySlotsTexture, true, WindowSearchDepth))
-            : default;
-
-    private static bool IsOpen(Element element, string texture) => element != null && HasTexture(element, texture) && element.IsVisible;
-
-    private bool TryGetTroop(long row, out Troop troop)
-    {
-        troop = null;
-        var offset = row - _troopBegin;
-        return offset >= 0 && offset < (long)_troops.Count * TroopTypeRowOffsets.Stride && offset % TroopTypeRowOffsets.Stride == 0
-            && _troops.TryGetValue((int)(offset / TroopTypeRowOffsets.Stride), out troop);
-    }
-
-    private bool TryReadPortrait(Element element, out Troop troop, out int count)
-    {
-        var portrait = Mem.Read<TroopPortraitOffsets>(element.Address);
-        count = portrait.Count;
-        return TryGetTroop(portrait.TroopRow, out troop);
-    }
-
-    private bool TryReadEnemy(out Squad[] enemy)
+    private bool TryReadEnemy(ConquerorsAttackWindow attack, out Squad[] enemy)
     {
         var list = new List<Squad>(GridRows * GridCols);
-        var lanes = _enemyGrid.Children;
-        for (var i = 0; i < Math.Min(lanes.Count, GridRows * GridCols); i++)
+        var frames = attack.EnemyTroops;
+        for (var i = 0; i < Math.Min(frames.Count, GridRows * GridCols); i++)
         {
-            if (lanes[i].ChildCount == 0)
+            if (frames[i] is not { IsEmpty: false, IsVisibleLocal: true } frame || frame.TroopType is not { } type)
                 continue;
-            var portrait = lanes[i].GetChildAtIndex(0);
-            if (portrait == null || !portrait.IsVisibleLocal || !TryReadPortrait(portrait, out var troop, out var count))
-                continue;
-            if (count > 0 && count <= MaxSquadSize)
-                list.Add(new Squad(troop, count, -1, i / GridCols, i % GridCols));
+            if (frame.Count is > 0 and <= MaxSquadSize)
+                list.Add(new Squad(ToTroop(type), frame.Count, -1, i / GridCols, i % GridCols));
         }
 
         enemy = list.ToArray();
@@ -182,63 +102,66 @@ public partial class Conquerors
 
     private bool IsSiege(Squad[] enemy)
     {
-        if (!GameController.Files.AllFiles.TryGetValue(MissionEnemyDat, out var file) || file.Ptr == 0)
-            return Fail("mission enemy table file not found");
-        if (file.Ptr != _missionFile && !TryLoadSieges(file.Ptr))
+        var rows = GameController.Files.ConquerorsMissionEnemyTroops.EntriesList;
+        if (!ReferenceEquals(rows, _siegesFrom) && !TryLoadSieges(rows))
             return false;
 
         return _siegeArmies.Contains(ArmyKey(enemy.Select(x => (x.Troop.Row, x.Count))));
     }
 
-    private bool TryLoadSieges(long file)
+    private bool TryLoadSieges(List<ConquerorsMissionEnemyTroop> rows)
     {
-        var holder = Mem.Read<DatFileOffsets>(file).Rows;
-        if (holder == 0 || !TryReadVector<MissionEnemyRowOffsets>(Mem.Read<StdVector>(holder), out var rows, MaxMissionEnemies))
-            return Fail("bad mission enemy table");
+        if (rows.Count == 0)
+            return Fail("mission enemy table is empty");
 
         var armies = new HashSet<string>();
         foreach (var mission in rows.GroupBy(x => x.Mission))
         {
-            if (mission.Key == 0 || Mem.Read<MissionRowOffsets>(mission.Key).Fortified != 1)
+            if (mission.Key is not { Fortified: true })
                 continue;
             var squads = new List<(int Troop, int Count)>();
             foreach (var row in mission)
             {
-                if (!TryGetTroop(row.TroopRow, out var troop))
+                if (row.TroopType is not { } type)
                     return Fail("bad mission troop pointer");
-                squads.Add((troop.Row, row.Count));
+                squads.Add((ToTroop(type).Row, row.Count));
             }
 
             armies.Add(ArmyKey(squads));
         }
 
         _siegeArmies = armies;
-        _missionFile = file;
+        _siegesFrom = rows;
         return true;
     }
 
-    private bool TryReadStock(long state, Squad[] army, out Squad[] stock)
+    private bool TryReadStock(ConquerorsState management, Squad[] army, out Squad[] stock)
     {
         stock = null;
-        if (!TryReadVector<ReserveEntryOffsets>(Mem.Read<ConquerorsStateOffsets>(state).Reserve, out var reserve, MaxReserve))
-            return Fail("bad reserve vector");
-
         var totals = new Dictionary<int, int>();
-        foreach (var entry in reserve)
+        foreach (var troops in management.Reserves)
         {
-            if (entry.Count == 0)
+            if (troops is not { Count: > 0 })
                 continue;
-            if (entry.Count > MaxSquadSize)
+            if (troops.Count > MaxSquadSize)
                 return Fail("bad reserve count");
-            if (!TryGetTroop(entry.TroopRow, out var troop))
+            if (troops.Type is not { } type)
                 return Fail("bad reserve troop pointer");
-            totals[troop.Id] = totals.GetValueOrDefault(troop.Id) + (int)entry.Count;
+            totals[type.Key] = totals.GetValueOrDefault(type.Key) + troops.Count;
         }
 
         foreach (var squad in army)
             totals[squad.Troop.Id] = totals.GetValueOrDefault(squad.Troop.Id) + squad.Count;
 
-        stock = totals.OrderBy(x => x.Key).Select(x => new Squad(_troopsById[x.Key], x.Value, -1, -1, -1)).ToArray();
+        var list = new List<Squad>(totals.Count);
+        foreach (var (key, count) in totals.OrderBy(x => x.Key))
+        {
+            if (GameController.Files.ConquerorsTroopTypes.GetByKey(key) is not { } type)
+                return Fail($"unknown reserve troop key {key}");
+            list.Add(new Squad(ToTroop(type), count, -1, -1, -1));
+        }
+
+        stock = list.ToArray();
         return true;
     }
 
@@ -250,71 +173,56 @@ public partial class Conquerors
 
         RectangleF[] slots = null;
         var reserve = new List<Portrait>();
-        if (IsOpen(_reserve, ReserveTexture))
+        if (GameController.IngameState.IngameUi.ConquerorsArmyWindow is { IsVisible: true } armyWindow)
         {
             slots = [];
-            if (IsOpen(_armyGrid, ArmySlotsTexture) && _armyGrid.ChildCount >= ArmySlots)
-                slots = _armyGrid.Children.Take(ArmySlots).Select(x => x.GetClientRectCache).ToArray();
+            if (armyWindow.ArmyTroops.Count >= ArmySlots)
+                slots = armyWindow.ArmyTroops.Take(ArmySlots).Select(x => x.GetClientRectCache).ToArray();
             else
                 Fail("army grid not found");
-            CollectPortraits(_reserve, reserve);
+            foreach (var frame in armyWindow.ReserveTroops)
+                if (frame.IsVisibleLocal && TryReadPortrait(frame, out var troop, out _))
+                    reserve.Add(new Portrait(troop.Id, frame.GetClientRectCache, frame.Parent?.Address ?? 0));
         }
 
-        var button = IsOpen(_armyBar, ArmySlotsTexture) ? _armyBar.Parent?.GetChildAtIndex(0)?.GetClientRectCache : null;
+        var button = GameController.IngameState.IngameUi.WorldMap?.Conquerors?.AttackMissionWindow?.AttackButton?.GetClientRectCache;
         return new Preplan(chosen, army, stock, slots, reserve.ToArray(), button, slots == null ? null : ReadSplitWindow(reserve), slots == null ? null : ReadHeldSquad());
+    }
+
+    private bool TryReadPortrait(Element element, out Troop troop, out int count)
+    {
+        troop = null;
+        count = 0;
+        if (element.AsObject<ConquerorsTroopFrame>() is not { IsEmpty: false } frame || frame.TroopType is not { } type)
+            return false;
+        troop = ToTroop(type);
+        count = frame.Count;
+        return true;
     }
 
     private SplitWindow ReadSplitWindow(List<Portrait> reserve)
     {
-        foreach (var window in GameController.IngameState.IngameUi.Children)
-        {
-            if (!window.IsVisible)
-                continue;
-            var source = Mem.Read<SplitWindowOffsets>(window.Address).SourceFrame;
-            var portrait = reserve.FirstOrDefault(x => x.Frame == source);
-            if (portrait == null || window.ChildCount == 0)
-                continue;
+        if (GameController.IngameState.IngameUi.ConquerorsConfirmationWindow is not { IsVisible: true, SliderPanel: { } panel } window || window.Slider == null)
+            return null;
+        if (window.SourceFrame is not { } source || reserve.FirstOrDefault(x => x.Frame == source.Address) is not { } portrait)
+            return null;
 
-            if (window.GetChildAtIndex(0) is not { ChildCount: > 0 } panel || panel.GetChildAtIndex(0) is not { } bar)
-                continue;
-
-            var slider = Mem.Read<SplitSliderOffsets>(bar.Address);
-            if (slider.Max > 0 && slider.Max <= MaxSquadSize && slider.Value >= 0 && slider.Value <= slider.Max)
-                return new SplitWindow(portrait.TroopId, slider.Value, slider.Max, panel.GetClientRectCache);
-        }
-
-        return null;
+        return window.SliderMax > 0 && window.SliderMax <= MaxSquadSize && window.SliderValue >= 0 && window.SliderValue <= window.SliderMax
+            ? new SplitWindow(portrait.TroopId, window.SliderValue, window.SliderMax, panel.GetClientRectCache)
+            : null;
     }
 
     private HeldSquad ReadHeldSquad()
     {
         foreach (var window in GameController.IngameState.IngameUi.Children)
         {
-            if (!window.IsVisible || window.ChildCount == 0)
+            if (!window.IsVisible || window.GetChildAtIndex(0) is not { ChildCount: > 0 } frame)
                 continue;
-            if (window.GetChildAtIndex(0) is not { ChildCount: > 0 } frame)
-                continue;
-            var portrait = frame.GetChildAtIndex(0);
-            if (portrait == null || !portrait.IsVisibleLocal || !TryReadPortrait(portrait, out var troop, out var count))
-                continue;
-            if (count > 0 && count <= MaxSquadSize)
+            if (frame.IsVisibleLocal && TryReadPortrait(frame, out var troop, out var count) && count is > 0 and <= MaxSquadSize)
                 return new HeldSquad(troop.Id, count);
         }
 
         return null;
-    }
-
-    private void CollectPortraits(Element element, List<Portrait> portraits)
-    {
-        foreach (var child in element.Children)
-        {
-            if (!child.IsVisibleLocal)
-                continue;
-            if (TryReadPortrait(child, out var troop, out _))
-                portraits.Add(new Portrait(troop.Id, child.GetClientRectCache, element.Address));
-            else
-                CollectPortraits(child, portraits);
-        }
     }
 
     private static bool SameSquad(Squad a, Squad b) => a.Troop.Id == b.Troop.Id && a.Count == b.Count;
@@ -446,7 +354,7 @@ public partial class Conquerors
         keepLines ? GridCols - (siege && line == SiegeZone.Row ? 1 : 0) : ArmySlots - (siege ? 1 : 0);
 
     private static (float Main, float Other) Score(Squad[] squads, Squad[] enemy, bool keepLines, bool siege) =>
-        Solve(new BattleState(squads, enemy, [], siege ? SiegeZone : null, default, default), false, keepLines).Score;
+        Solve(new BattleState(squads, enemy, [], siege ? SiegeZone : null, null), false, keepLines).Score;
 
     private static Squad[] Split(Squad[] stock, int[] parts)
     {

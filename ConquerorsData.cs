@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Numerics;
+using ExileCore2.PoEMemory.MemoryObjects.Conquerors;
 using ExileCore2.Shared;
 
 namespace Conquerors;
@@ -11,7 +12,7 @@ public sealed record Squad(Troop Troop, int Count, int Slot, int Row, int Col);
 
 public readonly record struct Zone(int Row, int Col);
 
-public sealed record BattleState(Squad[] Army, Squad[] Enemy, Squad[] Placed, Zone? Blocked, Vector2 Marker, Matrix4x4 Camera);
+public sealed record BattleState(Squad[] Army, Squad[] Enemy, Squad[] Placed, Zone? Blocked, ConquerorsBattle Battle);
 
 public sealed record Assignment(Squad Squad, Zone Zone, Squad Target, float Dealt, float Lost);
 

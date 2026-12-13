@@ -20,4 +20,7 @@ public class ConquerorsSettings : ISettings
 
     [Menu("Show score breakdown")]
     public ToggleNode ShowBreakdown { get; set; } = new ToggleNode(false);
+
+    [Menu("Debug: draw projected grid cells with coordinates")]
+    public ToggleNode DebugCells { get; set; } = new ToggleNode(true);
 }

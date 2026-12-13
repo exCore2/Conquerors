@@ -3,41 +3,27 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Linq;
 using System.Numerics;
-using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using ExileCore2;
-using ExileCore2.PoEMemory;
-using ExileCore2.PoEMemory.MemoryObjects;
+using ExileCore2.PoEMemory.FilesInMemory.Conquerors;
+using ExileCore2.PoEMemory.MemoryObjects.Conquerors;
 using ExileCore2.Shared.Enums;
 using ExileCore2.Shared.Helpers;
-using ExileCore2.Shared.Interfaces;
-using GameOffsets2.Native;
-using static Conquerors.ConquerorsOffsets;
 
 namespace Conquerors;
 
 public partial class Conquerors : BaseSettingsPlugin<ConquerorsSettings>
 {
-    private const string TroopDat = "Data/Balance/ConquerorsTroopTypes.dat";
-    private const string StartButtonTexture = "StartBattleButtonBg.dds";
-    private const string MarkerPath = "Metadata/MiscellaneousObjects/Conquerors/PlacementMarkerPlayer";
-    private const string CatapultPath = "Metadata/Terrain/Leagues/Conquerors/Battle/Catapult";
+    private const int ArmySlots = ConquerorsState.ArmySlotCount;
+
+    // zone indexing uses GridCols as the stride; the real battle sizes come from battle.Columns and
+    // battle.Lanes (TryReadState refuses anything beyond this) and Solve only offers the real cells.
     private const int GridRows = 2;
     private const int GridCols = 4;
-    private const float ZoneDepth = 78f;
-    private const float ZoneWidth = 208f;
-    private const float RowGap = 24f;
-    private const float LaneGap = 14f;
-    private const int MaxEntries = 16;
-    private const int MaxTroopRows = 1000;
-    private const int MaxRefs = 32;
-    private const uint MaxSquadSize = 100000;
-    private const int WindowSearchMs = 500;
-    private const int TroopRetryMs = 500;
+    private const float DebugCrossReach = 12f;
+
+    private const int MaxSquadSize = 100000;
     private const int MissingLogMs = 3000;
-    private const string BattleRuleset = "ConquerorsBattleRules";
-    private const string ManagementRuleset = "ConquerorsManagementRules";
 
     // might be a way to mine this from the game data or memory, tbd. just hardcoding based on tooltips for now.
     private const float EffectiveOffence = 2f;
@@ -87,15 +73,12 @@ public partial class Conquerors : BaseSettingsPlugin<ConquerorsSettings>
         "BuffAlliedLife", "Healing", "Rebirth", "AlliesIntangible", "SiphoningShot", "DazesFrontline", "DazeRanged", "Vampiric", "Unleashed", "ArmourBreaking"
     ];
 
-    private const string ArmyPanelTexture = "TownCompositionFrame.dds";
-    private const string ArmySlotsTexture = "CompositionBg.dds";
-    private const float WorldPerGrid = (float)PoeMapExtension.TileToWorldConversion / PoeMapExtension.TileToGridConversion;
+
     private const float BadgeWidth = 0.6f;
     private const float BadgeHeight = 0.3f;
     private const float BadgePadding = 0.15f;
     private const int BadgeBoxAlpha = 200;
     private const int BenchedAlpha = 90;
-    private const float MinClipW = 0.001f;
 
     private readonly HashSet<string> _logged = new();
     private BattleState _state;
@@ -103,33 +86,19 @@ public partial class Conquerors : BaseSettingsPlugin<ConquerorsSettings>
     private Task<Solution> _solving;
     private string _solveKey;
     private string _solvingKey;
-    private Element _window;
-    private Element _startButton;
-    private Element _armySlots;
-    private long _nextWindowSearch;
-    private long _troopFile;
-    private long _troopBegin;
-    private long _nextTroopLoad;
     private long _noEnemySince;
-    private long _noMarkerSince;
-    private Dictionary<int, Troop> _troops;
-    private Dictionary<int, Troop> _troopsById;
-
-    private IMemory Mem => GameController.Memory;
+    private readonly Dictionary<ConquerorsTroopType, Troop> _troops = [];
 
     #region Render/Tick
 
     public override void AreaChange(AreaInstance area)
     {
+        _logged.Clear();
         _state = null;
         _solution = null;
         _solveKey = null;
         if (_solving == null)
             _solvingKey = null;
-        _window = null;
-        _startButton = null;
-        _armySlots = null;
-        _nextWindowSearch = 0;
         ResetPreplan();
     }
 
@@ -137,10 +106,10 @@ public partial class Conquerors : BaseSettingsPlugin<ConquerorsSettings>
     {
         try
         {
-            var (battle, management) = GameController.InGame ? FindHandlers() : default;
-            _state = TryReadState(battle, management, out var state) ? state : null;
+            var serverData = GameController.InGame ? GameController.IngameState.ServerData : null;
+            _state = TryReadState(serverData?.ConquerorsBattle, serverData?.Conquerors, out var state) ? state : null;
             UpdateSolution();
-            UpdatePreplan(battle, management);
+            UpdatePreplan(serverData?.ConquerorsBattle, serverData?.Conquerors);
         }
         catch (Exception e)
         {
@@ -202,6 +171,9 @@ public partial class Conquerors : BaseSettingsPlugin<ConquerorsSettings>
 
             if (_preplan is { } preplan)
                 DrawPreplan(preplan);
+
+            if (Settings.DebugCells)
+                DrawDebugCells();
         }
         catch (Exception e)
         {
@@ -234,120 +206,46 @@ public partial class Conquerors : BaseSettingsPlugin<ConquerorsSettings>
 
     #region State
 
-    private bool TryReadState(MechanicHandler battle, MechanicHandler management, out BattleState state)
+    private bool TryReadState(ConquerorsBattle battle, ConquerorsState management, out BattleState state)
     {
         state = null;
-        if (battle == null || !IsSetupOpen())
+        if (GameController.IngameState.IngameUi.ConquerorsBattleWindow?.StartBattleButton is not { IsVisible: true } || battle == null || management == null)
         {
             _noEnemySince = 0;
-            _noMarkerSince = 0;
             return false;
         }
 
-        if (battle.Address == 0)
-            return Fail("battle handler pointer is 0");
-        if (management == null || management.Address == 0)
-            return Fail("management handler missing");
-        if (!TryLoadTroops() || !TryReadStateAddress(management.Address, out var stateAddress) || !TryReadArmy(stateAddress, false, out var army))
-            return false;
-        var ruleset = Mem.Read<BattleRulesetOffsets>(battle.Address);
-        if (!TryReadSquads(ruleset.Enemy, ruleset.TypeInfo.First, false, out var enemy) || !TryReadSquads(ruleset.Placed, ruleset.TypeInfo.First, true, out var placed))
+        if (!TryReadArmy(management, false, out var army) || !TryReadFormation(battle.EnemyPlacements, false, out var enemy) || !TryReadFormation(battle.PlayerPlacements, true, out var placed))
             return false;
         if (!Expect(enemy.Length > 0, ref _noEnemySince, "enemy formation is empty"))
             return false;
-        if (!TryReadCamera(out var camera) || !TryReadField(out var marker, out var blocked))
-            return false;
+        if (battle.Columns != GridRows || battle.Lanes is < 1 or > GridCols)
+            return Fail($"battle grid is {battle.Columns}x{battle.Lanes}, solver knows up to {GridRows}x{GridCols}");
+        if (enemy.Concat(placed).Any(s => s.Row >= battle.Columns || s.Col >= battle.Lanes))
+            return Fail("a squad sits outside the battle grid");
+        if (GameController.IngameState.Camera.ConquerorsCamera == null)
+            return Fail("battle camera not found");
 
-        state = new BattleState(army, enemy, placed, blocked, marker, camera);
+        state = new BattleState(army, enemy, placed, battle.CatapultCell is { } catapult ? new Zone(catapult.X, catapult.Y) : null, battle);
         return true;
     }
 
-    private (MechanicHandler Battle, MechanicHandler Management) FindHandlers()
-    {
-        var handlers = GameController.IngameState.ServerData.MechanicHandlersByRulesetName;
-        return (handlers.GetValueOrDefault(BattleRuleset), handlers.GetValueOrDefault(ManagementRuleset));
-    }
-
-    private bool IsSetupOpen()
-    {
-        if (_startButton != null && IsStartButton(_startButton) && _startButton.IsVisible)
-            return true;
-
-        var now = Environment.TickCount64;
-        if (now < _nextWindowSearch)
-            return false;
-        _nextWindowSearch = now + WindowSearchMs;
-
-        foreach (var window in GameController.IngameState.IngameUi.Children)
-        {
-            if (!window.IsVisible)
-                continue;
-            foreach (var child in window.Children)
-            {
-                if (!IsStartButton(child))
-                    continue;
-                _window = window;
-                _armySlots = null;
-                _startButton = child;
-                return child.IsVisible;
-            }
-        }
-
-        return false;
-    }
-
-    private static bool IsStartButton(Element element) => HasTexture(element, StartButtonTexture);
-
-    private static bool HasTexture(Element element, string texture) =>
-        element.TextureName?.EndsWith(texture, StringComparison.OrdinalIgnoreCase) == true;
-
-    private bool TryReadVector<T>(StdVector vector, out T[] items, int max = MaxEntries) where T : unmanaged
-    {
-        items = null;
-        var size = Unsafe.SizeOf<T>();
-        var span = vector.Last - vector.First;
-        if (span < 0 || span > (long)max * size || span % size != 0 || (span != 0 && vector.First == 0))
-            return false;
-        if (span == 0)
-        {
-            items = [];
-            return true;
-        }
-
-        var data = Mem.ReadBytes(vector.First, (int)span);
-        if (data == null || data.Length != span)
-            return false;
-        items = MemoryMarshal.Cast<byte, T>(data).ToArray();
-        return true;
-    }
-
-    private bool TryReadStateAddress(long management, out long stateAddress)
-    {
-        stateAddress = 0;
-        if (!TryReadVector<StateEntryOffsets>(Mem.Read<ManagementRulesetOffsets>(management).States, out var states) || states.Length == 0)
-            return Fail("bad state vector");
-        if (states.Length > 1)
-            return Fail($"{states.Length} conquerors states (party?), can't tell which one is ours");
-        stateAddress = states[0].State;
-        return stateAddress != 0 || Fail("state pointer is 0");
-    }
-
-    private bool TryReadArmy(long stateAddress, bool allowEmpty, out Squad[] army)
+    private bool TryReadArmy(ConquerorsState management, bool allowEmpty, out Squad[] army)
     {
         army = null;
-        var slots = Mem.Read<ConquerorsStateOffsets>(stateAddress).Army;
+        var slots = management.Army;
+        if (slots.Count != ArmySlots)
+            return Fail($"army has {slots.Count} slots, expected {ArmySlots}");
         var squads = new List<Squad>(ArmySlots);
-        for (var slot = 0; slot < ArmySlots; slot++)
+        for (var slot = 0; slot < slots.Count; slot++)
         {
-            var id = slots[slot].TroopId;
-            var count = slots[slot].Count;
-            if (count == 0)
+            if (slots[slot] is not { Count: > 0 } troops)
                 continue;
-            if (count > MaxSquadSize)
+            if (troops.Count > MaxSquadSize)
                 return Fail("bad army squad count");
-            if (!_troopsById.TryGetValue(id, out var troop))
-                return Fail($"unknown troop id {id}");
-            squads.Add(new Squad(troop, (int)count, slot, -1, -1));
+            if (troops.Type is not { } type)
+                return Fail($"army slot {slot} has no troop row");
+            squads.Add(new Squad(ToTroop(type), troops.Count, slot, -1, -1));
         }
 
         if (squads.Count == 0 && !allowEmpty)
@@ -356,172 +254,35 @@ public partial class Conquerors : BaseSettingsPlugin<ConquerorsSettings>
         return true;
     }
 
-    private bool TryReadSquads(StdVector vector, long types, bool placed, out Squad[] squads)
+    private bool TryReadFormation(IReadOnlyList<ConquerorsPlacement> placements, bool placed, out Squad[] squads)
     {
         squads = null;
         var kind = placed ? "placed" : "enemy";
-        if (!TryReadVector<PlacementOffsets>(vector, out var entries))
-            return Fail($"bad {kind} vector");
-        if (entries.Length > 0 && types == 0)
-            return Fail("type info pointer is 0");
-
-        var list = new List<Squad>(entries.Length);
-        foreach (var entry in entries)
+        var list = new List<Squad>(placements.Count);
+        foreach (var placement in placements)
         {
-            var slot = placed ? entry.ArmySlot : -1;
-            var typeOffset = entry.TypeInfo - types;
-            if (entry.Row >= GridRows || entry.Col >= GridCols || slot >= ArmySlots || entry.Count < 0 || entry.Count > MaxSquadSize)
-                return Fail($"bad {kind} entry");
-            if (entry.Count == 0)
+            if (placement.Count is < 0 or > MaxSquadSize)
+                return Fail($"bad {kind} squad count");
+            if (placement.Count == 0)
                 continue;
-            if (typeOffset < 0 || typeOffset % TroopTypeInfoOffsets.Stride != 0 || typeOffset / TroopTypeInfoOffsets.Stride >= _troops.Count)
+            if (placement.Type is not { } type)
                 return Fail($"bad {kind} troop pointer");
-            list.Add(new Squad(_troops[(int)(typeOffset / TroopTypeInfoOffsets.Stride)], entry.Count, slot, entry.Row, entry.Col));
+            if (placement.Column >= GridRows || placement.Lane >= GridCols || (placed && placement.ArmySlot >= ArmySlots))
+                return Fail($"bad {kind} entry");
+            list.Add(new Squad(ToTroop(type), placement.Count, placed ? placement.ArmySlot : -1, placement.Column, placement.Lane));
         }
 
         squads = list.ToArray();
         return true;
     }
 
-    private bool TryReadCamera(out Matrix4x4 camera)
-    {
-        camera = default;
-        var framework = Mem.Read<CameraOffsets>(GameController.IngameState.Camera.Address);
-        var battle = framework.BattleCamera == 0 ? default : Mem.Read<BattleCameraOffsets>(framework.BattleCamera);
-        if (framework.BattleCamera == 0 || battle.VTable != framework.VTable)
-            return Fail("battle camera not found");
-        camera = battle.ViewProjection;
-        return IsUsable(camera) || Fail("bad battle camera matrix");
-    }
-
-    private static bool IsUsable(Matrix4x4 camera)
-    {
-        for (var row = 0; row < 4; row++)
-        {
-            for (var col = 0; col < 4; col++)
-            {
-                if (!float.IsFinite(camera[row, col]))
-                    return false;
-            }
-        }
-
-        return camera.M44 != 0;
-    }
-
-    private bool TryReadField(out Vector2 marker, out Zone? blocked)
-    {
-        marker = default;
-        blocked = null;
-        var found = false;
-        var catapults = new List<Vector2>();
-        foreach (var entity in GameController.Entities)
-        {
-            var path = entity.Metadata;
-            if (path == MarkerPath)
-            {
-                marker = entity.GridPos;
-                found = true;
-            }
-            else if (path == CatapultPath)
-            {
-                catapults.Add(entity.GridPos);
-            }
-        }
-
-        if (!Expect(found, ref _noMarkerSince, "placement marker not found"))
-            return false;
-
-        var position = marker;
-        blocked = catapults.Select(x => ZoneAt(position, x)).Where(x => x != null)
-            .GroupBy(x => x).OrderByDescending(x => x.Count()).FirstOrDefault()?.Key;
-        return true;
-    }
-
-    private static Vector2 ZoneCentre(Vector2 marker, int row, int col) =>
-        new(marker.X - ZoneDepth / 2 - (row == 1 ? 0 : ZoneDepth + RowGap), marker.Y + (col - 1.5f) * (ZoneWidth + LaneGap));
-
-    private static Zone? ZoneAt(Vector2 marker, Vector2 position)
-    {
-        for (var row = 0; row < GridRows; row++)
-        {
-            for (var col = 0; col < GridCols; col++)
-            {
-                var distance = Vector2.Abs(position - ZoneCentre(marker, row, col));
-                if (distance.X <= (ZoneDepth + RowGap) / 2 && distance.Y <= (ZoneWidth + LaneGap) / 2)
-                    return new Zone(row, col);
-            }
-        }
-
-        return null;
-    }
-
-    #endregion
-
-    #region Troops
-
-    private bool TryLoadTroops()
-    {
-        if (!GameController.Files.AllFiles.TryGetValue(TroopDat, out var file) || file.Ptr == 0)
-            return Fail("troop table file not found");
-        if (file.Ptr == _troopFile)
-            return true;
-
-        var now = Environment.TickCount64;
-        if (now < _nextTroopLoad)
-            return false;
-        _nextTroopLoad = now + TroopRetryMs;
-
-        _troopFile = 0;
-        var holder = Mem.Read<DatFileOffsets>(file.Ptr).Rows;
-        if (holder == 0)
-            return Fail("troop table holder is 0");
-        var table = Mem.Read<StdVector>(holder);
-        if (!TryReadVector<TroopTypeRowOffsets>(table, out var rows, MaxTroopRows) || rows.Length == 0)
-            return Fail($"bad troop table span {table.Last - table.First}");
-
-        var troops = new Dictionary<int, Troop>();
-        var troopsById = new Dictionary<int, Troop>();
-        for (var row = 0; row < rows.Length; row++)
-        {
-            var props = ReadRefIds(rows[row].Properties);
-            var tags = ReadRefIds(rows[row].Tags);
-            var resist = ReadRefIds(rows[row].Resistances);
-            if (props == null || tags == null || resist == null)
-                return Fail($"bad troop table list in row {row}");
-
-            var troop = new Troop(row, rows[row].Id, ReadString(rows[row].Name), rows[row].Power, tags, resist, props);
-            troops[row] = troop;
-            troopsById.TryAdd(troop.Id, troop);
-        }
-
-        _troopBegin = table.First;
-        _troops = troops;
-        _troopsById = troopsById;
-        _troopFile = file.Ptr;
-        return true;
-    }
-
-    private HashSet<string> ReadRefIds(DatArrayOffsets array)
-    {
-        if (array.Count < 0 || array.Count > MaxRefs || (array.Count > 0 && array.Data == 0))
-            return null;
-
-        var ids = new HashSet<string>();
-        for (var i = 0; i < array.Count; i++)
-        {
-            var row = Mem.Read<DatRefOffsets>(array.Data + i * Unsafe.SizeOf<DatRefOffsets>()).Row;
-            if (row == 0)
-                return null;
-            var id = ReadString(Mem.Read<long>(row));
-            if (id.Length == 0)
-                return null;
-            ids.Add(id);
-        }
-
-        return ids;
-    }
-
-    private string ReadString(long address) => address == 0 ? string.Empty : Mem.ReadStringU(address) ?? string.Empty;
+    private Troop ToTroop(ConquerorsTroopType type) =>
+        _troops.TryGetValue(type, out var troop)
+            ? troop
+            : _troops[type] = new(
+                GameController.Files.ConquerorsTroopTypes.EntriesList.IndexOf(type), type.Key, type.Name, type.Power,
+                [.. type.Tags.Select(x => x?.Id).Where(x => x != null)], [.. type.Resistances.Select(x => x?.Id).Where(x => x != null)],
+                [.. type.Properties.Select(x => x?.Id).Where(x => x != null)]);
 
     #endregion
 
@@ -816,10 +577,11 @@ public partial class Conquerors : BaseSettingsPlugin<ConquerorsSettings>
     {
         var tables = BuildTables(state);
         var own = tables.Own;
+        var lanes = state.Battle?.Lanes ?? GridCols;
         var zones = new List<int>();
         for (var row = FrontRow; row >= BackRow; row--)
         {
-            for (var col = 0; col < GridCols; col++)
+            for (var col = 0; col < lanes; col++)
             {
                 if (state.Blocked != new Zone(row, col))
                     zones.Add(row * GridCols + col);
@@ -915,30 +677,22 @@ public partial class Conquerors : BaseSettingsPlugin<ConquerorsSettings>
 
     private void DrawField(BattleState state, Solution solution)
     {
-        var screen = GameController.IngameState.Camera.Size;
-        var half = new Vector2(ZoneDepth * Settings.NumberSize.Value / 200f, 0);
+        if (GameController.IngameState.Camera.ConquerorsCamera is not { } camera)
+            return;
+        var half = Vector2.UnitX * (state.Battle.CellSize.X * Settings.NumberSize.Value / 200f / PoeMapExtension.WorldToGridConversion);
         foreach (var item in solution.Items)
         {
-            var centre = ZoneCentre(state.Marker, item.Zone.Row, item.Zone.Col);
-            var z = GameController.IngameState.Data.GetTerrainHeightAt(centre);
-            if (!TryProject(centre, z, state.Camera, screen, out var middle) || !TryProject(centre + half, z, state.Camera, screen, out var top)
-                || !TryProject(centre - half, z, state.Camera, screen, out var bottom))
-                continue;
-
-            var height = Vector2.Distance(top, bottom) / (1 + 2 * BadgePadding);
+            var grid = state.Battle.CellCenter(false, item.Zone.Row, item.Zone.Col);
+            var centre = grid.GridToWorld();
+            var terrainZ = GameController.IngameState.Data.GetTerrainHeightAt(grid);
+            var middle = camera.Project(new Vector3(centre, terrainZ));
+            var height = Vector2.Distance(
+                    camera.Project(new Vector3(centre + half, terrainZ)),
+                    camera.Project(new Vector3(centre - half, terrainZ))) /
+                (1 + 2 * BadgePadding);
             var placed = state.Placed.Any(x => x.Row == item.Zone.Row && x.Col == item.Zone.Col && SameTroopAndCount(x, item.Squad));
             DrawBadge(item.Squad.Slot, middle - BadgeSize(height) / 2, height, placed ? Settings.CorrectColor.Value : Settings.NumberColor.Value, BadgeBoxAlpha);
         }
-    }
-
-    private static bool TryProject(Vector2 grid, float z, Matrix4x4 camera, Vector2 screen, out Vector2 point)
-    {
-        var clip = Vector4.Transform(new Vector4(grid * WorldPerGrid, z, 1), camera);
-        point = default;
-        if (MathF.Abs(clip.W) < MinClipW)
-            return false;
-        point = new Vector2((clip.X / clip.W + 1) * screen.X / 2, (1 - clip.Y / clip.W) * screen.Y / 2);
-        return true;
     }
 
     #endregion
@@ -947,8 +701,7 @@ public partial class Conquerors : BaseSettingsPlugin<ConquerorsSettings>
 
     private void DrawBadges(BattleState state, Solution solution)
     {
-        var slots = ArmyPanelSlots();
-        if (slots == null || slots.Count < ArmySlots)
+        if (GameController.IngameState.IngameUi.ConquerorsBattleWindow?.Army?.Troops is not { Count: >= ArmySlots } slots)
         {
             Fail("army panel not found");
             return;
@@ -981,30 +734,40 @@ public partial class Conquerors : BaseSettingsPlugin<ConquerorsSettings>
             Graphics.DrawText(text, origin + new Vector2(size.X / 2, 0), color, FontAlign.Center);
     }
 
-    private IList<Element> ArmyPanelSlots()
+    // Crosshair + grid coords at the projected center of every real cell: all player cells first,
+    // then all enemy cells. Works without a solved state — pure projection check.
+    private void DrawDebugCells()
     {
-        if (_armySlots == null || !HasTexture(_armySlots, ArmySlotsTexture))
-        {
-            var panel = _window?.Children.FirstOrDefault(x => HasTexture(x, ArmyPanelTexture));
-            _armySlots = panel?.FindChildRecursive(x => HasTexture(x, ArmySlotsTexture));
-        }
+        if (GameController.IngameState.ServerData.ConquerorsBattle is not { } battle
+            || GameController.IngameState.Camera.ConquerorsCamera is not { } camera)
+            return;
 
-        return _armySlots?.Children;
-    }
+        var halfCell = battle.CellSize / (2 * PoeMapExtension.WorldToGridConversion);
+        foreach (var isEnemy in new[] { false, true })
+            for (var column = 0; column < battle.Columns; column++)
+                for (var lane = 0; lane < battle.Lanes; lane++)
+                {
+                    var grid = battle.CellCenter(isEnemy, column, lane);
+                    var centre = grid.GridToWorld();
+                    var terrainZ = GameController.IngameState.Data.GetTerrainHeightAt(grid);
+                    var middle = camera.Project(new Vector3(centre, terrainZ));
+                    var color = isEnemy ? Color.OrangeRed : Color.DeepSkyBlue;
 
-    private static Element FindByTexture(Element element, string texture, bool visibleOnly, int maxDepth)
-    {
-        foreach (var child in element.Children)
-        {
-            if (visibleOnly && !child.IsVisibleLocal)
-                continue;
-            if (HasTexture(child, texture))
-                return child;
-            if (maxDepth > 1 && FindByTexture(child, texture, visibleOnly, maxDepth - 1) is { } found)
-                return found;
-        }
+                    var corners = new[]
+                    {
+                        new Vector2(centre.X - halfCell.X, centre.Y - halfCell.Y),
+                        new Vector2(centre.X + halfCell.X, centre.Y - halfCell.Y),
+                        new Vector2(centre.X + halfCell.X, centre.Y + halfCell.Y),
+                        new Vector2(centre.X - halfCell.X, centre.Y + halfCell.Y),
+                    }.Select(c => camera.Project(new Vector3(c, terrainZ))).ToArray();
+                    for (var i = 0; i < 4; i++)
+                        Graphics.DrawLine(corners[i], corners[(i + 1) % 4], 1.5f, color);
 
-        return null;
+                    Graphics.DrawLine(middle - new Vector2(DebugCrossReach, 0), middle + new Vector2(DebugCrossReach, 0), 2, color);
+                    Graphics.DrawLine(middle - new Vector2(0, DebugCrossReach), middle + new Vector2(0, DebugCrossReach), 2, color);
+                    Graphics.DrawTextWithBackground($"{(isEnemy ? "foe" : "our")} {column},{lane}  {grid.X:0},{grid.Y:0}",
+                        middle + new Vector2(-50, DebugCrossReach), color, Color.Black);
+                }
     }
 
     #endregion
