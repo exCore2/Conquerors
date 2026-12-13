@@ -25,6 +25,13 @@ public partial class Conquerors
     private const float SplitTextScale = 2f;
     private const float SplitTextTop = 0.62f;
     private const float CountTop = 0.68f;
+    private const string EnemyGridTexture = "CompositionEnemyBg.dds";
+    private const int PopupSearchMs = 500;
+    private static readonly string[] AtlasPopupTextures = ["AtlasMapCoWPopup.dds", "AtlasMapCoWPopupSelected.dds"];
+
+    private Element _atlasGrid;
+    private long _nextPopupSearch;
+    private Squad[] _atlasEnemy;
 
     private List<ConquerorsMissionEnemyTroop> _siegesFrom;
     private HashSet<string> _siegeArmies;
@@ -44,6 +51,9 @@ public partial class Conquerors
     private void ResetPreplan()
     {
         _preplan = null;
+        _atlasGrid = null;
+        _nextPopupSearch = 0;
+        _atlasEnemy = null;
         CancelChoice();
         _choices.Clear();
         _chosen = null;
@@ -71,23 +81,66 @@ public partial class Conquerors
         army = null;
         stock = null;
         enemy = null;
-        var attack = GameController.IngameState.IngameUi.WorldMap?.Conquerors?.AttackMissionWindow;
-        if (battle != null || management == null || attack is not { IsVisible: true })
+        if (battle != null || management == null || !TryReadMissionEnemy(out enemy))
         {
             _noPortraitsSince = 0;
             return false;
         }
 
-        return TryReadEnemy(attack, out enemy) && TryReadArmy(management, true, out army) && TryReadStock(management, army, out stock);
+        return TryReadArmy(management, true, out army) && TryReadStock(management, army, out stock);
     }
 
-    private bool TryReadEnemy(ConquerorsAttackWindow attack, out Squad[] enemy)
+    private bool TryReadMissionEnemy(out Squad[] enemy)
+    {
+        enemy = null;
+        if (AttackWindow() is { } attack)
+            return TryReadEnemy(attack.EnemyTroops, out enemy);
+
+        if (AtlasEnemyGrid() is { Parent.Parent: { } section })
+        {
+            if (!TryReadEnemy(section.AsObject<ConquerorsMissionElement>().EnemyTroops, out enemy))
+                return false;
+            _atlasEnemy = enemy;
+            return true;
+        }
+
+        if (_atlasEnemy == null || GameController.IngameState.IngameUi.ConquerorsArmyWindow is not { IsVisible: true })
+            return false;
+
+        enemy = _atlasEnemy;
+        return true;
+    }
+
+    private ConquerorsAttackWindow AttackWindow() =>
+        GameController.IngameState.IngameUi.WorldMap?.Conquerors?.AttackMissionWindow is { IsVisible: true } attack ? attack : null;
+
+    private Element AtlasEnemyGrid()
+    {
+        var worldMap = GameController.IngameState.IngameUi.WorldMap;
+        if (worldMap is not { IsVisible: true })
+            return null;
+        if (_atlasGrid != null && HasTexture(_atlasGrid, EnemyGridTexture) && _atlasGrid.IsVisible)
+            return _atlasGrid;
+
+        var now = Environment.TickCount64;
+        if (now < _nextPopupSearch)
+            return null;
+        _nextPopupSearch = now + PopupSearchMs;
+        _atlasGrid = worldMap.Children.Where(x => x.IsVisible && AtlasPopupTextures.Any(texture => HasTexture(x, texture)))
+            .Select(x => x.FindChildRecursive(child => HasTexture(child, EnemyGridTexture)))
+            .FirstOrDefault(x => x is { IsVisible: true });
+        return _atlasGrid;
+    }
+
+    private static bool HasTexture(Element element, string texture) =>
+        element.TextureName?.EndsWith(texture, StringComparison.OrdinalIgnoreCase) == true;
+
+    private bool TryReadEnemy(IReadOnlyList<ConquerorsTroopFrame> frames, out Squad[] enemy)
     {
         var list = new List<Squad>(GridRows * GridCols);
-        var frames = attack.EnemyTroops;
         for (var i = 0; i < Math.Min(frames.Count, GridRows * GridCols); i++)
         {
-            if (frames[i] is not { IsEmpty: false, IsVisibleLocal: true } frame || frame.TroopType is not { } type)
+            if (frames[i] is not { IsEmpty: false, IsVisibleLocal: true } frame || frame.TroopType is not { } type || !IsTroopRow(type))
                 continue;
             if (frame.Count is > 0 and <= MaxSquadSize)
                 list.Add(new Squad(ToTroop(type), frame.Count, -1, i / GridCols, i % GridCols));
@@ -112,7 +165,7 @@ public partial class Conquerors
     private bool TryLoadSieges(List<ConquerorsMissionEnemyTroop> rows)
     {
         if (rows.Count == 0)
-            return Fail("mission enemy table is empty");
+            return false;
 
         var armies = new HashSet<string>();
         foreach (var mission in rows.GroupBy(x => x.Mission))
@@ -180,24 +233,47 @@ public partial class Conquerors
                 slots = armyWindow.ArmyTroops.Take(ArmySlots).Select(x => x.GetClientRectCache).ToArray();
             else
                 Fail("army grid not found");
-            foreach (var frame in armyWindow.ReserveTroops)
-                if (frame.IsVisibleLocal && TryReadPortrait(frame, out var troop, out _))
-                    reserve.Add(new Portrait(troop.Id, frame.GetClientRectCache, frame.Parent?.Address ?? 0));
+            if (armyWindow.ReserveList is { } list)
+                CollectPortraits(list, reserve);
         }
 
-        var button = GameController.IngameState.IngameUi.WorldMap?.Conquerors?.AttackMissionWindow?.AttackButton?.GetClientRectCache;
+        var button = AttackWindow() is { } attack
+            ? attack.AttackButton?.GetClientRectCache
+            : GameController.IngameState.IngameUi.WorldMap?.Conquerors?.Army?.ManageButton is { IsVisible: true } manage ? manage.GetClientRectCache : null;
         return new Preplan(chosen, army, stock, slots, reserve.ToArray(), button, slots == null ? null : ReadSplitWindow(reserve), slots == null ? null : ReadHeldSquad());
     }
+
+    private bool IsTroopRow(ConquerorsTroopType type) =>
+        GameController.Files.ConquerorsTroopTypes.EntriesList.Any(x => x.Address == type.Address);
 
     private bool TryReadPortrait(Element element, out Troop troop, out int count)
     {
         troop = null;
         count = 0;
-        if (element.AsObject<ConquerorsTroopFrame>() is not { IsEmpty: false } frame || frame.TroopType is not { } type)
+        if (element.AsObject<ConquerorsTroopFrame>() is not { IsEmpty: false } frame || frame.TroopType is not { } type || !IsTroopRow(type))
             return false;
         troop = ToTroop(type);
         count = frame.Count;
         return true;
+    }
+
+    private void CollectPortraits(Element element, List<Portrait> portraits, bool live = false)
+    {
+        foreach (var child in element.Children)
+        {
+            if (!child.IsVisibleLocal)
+                continue;
+            var frame = child.AsObject<ConquerorsTroopFrame>();
+            if (TryReadPortrait(child, out var troop, out var count) && count is > 0 and <= MaxSquadSize && frame.Portrait?.IsVisibleLocal != false)
+            {
+                var shown = frame.Portrait ?? child;
+                portraits.Add(new Portrait(troop.Id, count, live ? shown.GetClientRect() : shown.GetClientRectCache, child.Address));
+            }
+            else
+            {
+                CollectPortraits(child, portraits, live);
+            }
+        }
     }
 
     private SplitWindow ReadSplitWindow(List<Portrait> reserve)
@@ -206,9 +282,11 @@ public partial class Conquerors
             return null;
         if (window.SourceFrame is not { } source || reserve.FirstOrDefault(x => x.Frame == source.Address) is not { } portrait)
             return null;
+        if (panel.GetChildAtIndex(1) is not { } confirm)
+            return null;
 
         return window.SliderMax > 0 && window.SliderMax <= MaxSquadSize && window.SliderValue >= 0 && window.SliderValue <= window.SliderMax
-            ? new SplitWindow(portrait.TroopId, window.SliderValue, window.SliderMax, panel.GetClientRectCache)
+            ? new SplitWindow(portrait.TroopId, window.SliderValue, window.SliderMax, panel.GetClientRectCache, window.Slider.GetClientRect(), confirm.GetClientRect())
             : null;
     }
 
@@ -218,7 +296,8 @@ public partial class Conquerors
         {
             if (!window.IsVisible || window.GetChildAtIndex(0) is not { ChildCount: > 0 } frame)
                 continue;
-            if (frame.IsVisibleLocal && TryReadPortrait(frame, out var troop, out var count) && count is > 0 and <= MaxSquadSize)
+            if (frame.IsVisibleLocal && frame.AsObject<ConquerorsTroopFrame>().Portrait is { IsVisibleLocal: true }
+                && TryReadPortrait(frame, out var troop, out var count) && count is > 0 and <= MaxSquadSize)
                 return new HeldSquad(troop.Id, count);
         }
 
