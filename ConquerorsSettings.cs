@@ -22,5 +22,5 @@ public class ConquerorsSettings : ISettings
     public ToggleNode ShowBreakdown { get; set; } = new ToggleNode(false);
 
     [Menu("Debug: draw projected grid cells with coordinates")]
-    public ToggleNode DebugCells { get; set; } = new ToggleNode(true);
+    public ToggleNode DebugCells { get; set; } = new ToggleNode(false);
 }
