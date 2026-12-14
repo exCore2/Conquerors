@@ -278,16 +278,23 @@ public partial class Conquerors
 
     private SplitWindow ReadSplitWindow(List<Portrait> reserve)
     {
-        if (GameController.IngameState.IngameUi.ConquerorsConfirmationWindow is not { IsVisible: true, SliderPanel: { } panel } window || window.Slider == null)
-            return null;
-        if (window.SourceFrame is not { } source || reserve.FirstOrDefault(x => x.Frame == source.Address) is not { } portrait)
-            return null;
-        if (panel.GetChildAtIndex(1) is not { } confirm)
-            return null;
+        foreach (var element in GameController.IngameState.IngameUi.Children)
+        {
+            if (!element.IsVisible)
+                continue;
+            var window = element.AsObject<ConquerorsConfirmationWindow>();
+            if (window.SourceFrame is not { } source || reserve.FirstOrDefault(x => x.Frame == source.Address) is not { } portrait)
+                continue;
+            if (window.SliderPanel is not { } panel || window.Slider is not { } bar || panel.GetChildAtIndex(1) is not { } confirm)
+                continue;
 
-        return window.SliderMax > 0 && window.SliderMax <= MaxSquadSize && window.SliderValue >= 0 && window.SliderValue <= window.SliderMax
-            ? new SplitWindow(portrait.TroopId, window.SliderValue, window.SliderMax, panel.GetClientRectCache, window.Slider.GetClientRect(), confirm.GetClientRect())
-            : null;
+            var value = window.SliderValue;
+            var max = window.SliderMax;
+            if (max > 0 && max <= MaxSquadSize && value >= 0 && value <= max)
+                return new SplitWindow(portrait.TroopId, value, max, panel.GetClientRectCache, bar.GetClientRect(), confirm.GetClientRect());
+        }
+
+        return null;
     }
 
     private HeldSquad ReadHeldSquad()
